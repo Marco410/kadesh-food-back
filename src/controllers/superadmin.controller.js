@@ -1,6 +1,6 @@
 const Stripe = require("stripe");
 const { CONFIG } = require("../config");
-const { removeRefreshTokenDB, addRefreshTokenDB, verifyRefreshTokenDB } = require("../services/auth.service");
+const { removeRefreshTokenDB, addRefreshTokenDB, verifyRefreshTokenDB, removeExpiredRefreshTokensDB } = require("../services/auth.service");
 const { signInDB, getAdminUserDB, getActiveTenantsDB, getInActiveTenantsDB, getAllTenantsDB, getOrdersProcessedTodayDB, getSalesVolumeTodayDB, getMRRValueDB, getARRValueDB, getRestaurantsTotalCustomersDB, getSuperAdminTopSellingItemsDB, getSuperAdminSalesVolumeDB, getSuperAdminOrdersProcessedDB, getTenantsDB, addTenantDB, updateTenantDB, getTenantCntByIdDB, getTenantDetailsByIdDB, logoutAllUsersOfTenantDB, deleteTenantDB, getTenantsDataByStatusDB, getTenantSubscriptionHistoryDB, getTenantTotalUsersDB, getTenantDetailsDB, getTenantStoreDetailsDB, upsertGatewayDB, getGatewayDB, updateGatewayStatusDB, getAllPaymentGatewaysDB, activatePaymentGatewayDB } = require("../services/superadmin.service")
 const { generateAccessToken, generateRefreshToken } = require("../utils/jwt");
 const { checkEmailExistsSuperadminDB } = require('../services/auth.service');
@@ -159,6 +159,13 @@ exports.getNewAccessToken = async (req, res) => {
                 path: "/"
             };
             const u = await getAdminUserDB(user.username);
+            if (!u) {
+                return res.status(401).json({
+                    success: false,
+                    loginNeeded: true,
+                    message: req.__("login_again_to_access") // Translate message
+                });
+            }
             const payload = {
                 username: u.email,
                 name: u.name,
@@ -168,10 +175,46 @@ exports.getNewAccessToken = async (req, res) => {
 
             res.cookie('accessToken', accessToken, cookieOptions);
 
+            // Sliding session: once the refresh token has used half of its lifetime,
+            // issue a new one. The old one stays valid until it expires on its own,
+            // so other open tabs keep working.
+            let newRefreshToken;
+            const refreshLifetimeMs = parseInt(CONFIG.COOKIE_EXPIRY_REFRESH);
+            const remainingMs = user.exp * 1000 - Date.now();
+            if (refreshLifetimeMs > 0 && remainingMs < refreshLifetimeMs / 2) {
+                newRefreshToken = generateRefreshToken(payload);
+                const refreshTokenExpiry = new Date(Date.now() + refreshLifetimeMs);
+
+                const deviceDetails = req.useragent || {};
+                await addRefreshTokenDB(
+                    u.email,
+                    newRefreshToken,
+                    refreshTokenExpiry,
+                    req.connection.remoteAddress,
+                    `${deviceDetails.platform}\nBrowser: ${deviceDetails.browser}`,
+                    null,
+                    null
+                );
+                await removeExpiredRefreshTokensDB(u.email, null);
+
+                res.cookie('refreshToken', newRefreshToken, {
+                    ...cookieOptions,
+                    expires: refreshTokenExpiry,
+                });
+                res.cookie('kadeshfood__authenticated', true, {
+                    expires: refreshTokenExpiry,
+                    domain: CONFIG.FRONTEND_DOMAIN_COOKIE,
+                    sameSite: false,
+                    secure: process.env.NODE_ENV == "production",
+                    path: "/"
+                });
+            }
+
             return res.status(200).json({
                 success: true,
                 message: req.__("new_token_created_successfully"), // Translate message
-                accessToken
+                accessToken,
+                ...(newRefreshToken ? { refreshToken: newRefreshToken } : {}),
             });
         } else {
             res.clearCookie('accessToken', {

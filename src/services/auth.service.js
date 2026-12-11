@@ -225,6 +225,27 @@ exports.removeRefreshTokenDB = async (username, refreshToken) => {
     }
 };
 
+// tenantId may be null (superadmin tokens); `<=>` is MySQL's null-safe equality.
+exports.removeExpiredRefreshTokensDB = async (username, tenantId) => {
+
+    const conn = await getMySqlPromiseConnection();
+
+    try {
+        const sql = `
+        DELETE FROM refresh_tokens
+        WHERE username = ? AND tenant_id <=> ? AND expiry < NOW();
+        `;
+
+        await conn.query(sql, [username, tenantId]);
+        return;
+    } catch (error) {
+        console.error(error);
+        throw error;
+    } finally {
+        conn.release();
+    }
+};
+
 exports.removeRefreshTokenByDeviceIdDB = async (username, deviceId) => {
 
     const conn = await getMySqlPromiseConnection();
