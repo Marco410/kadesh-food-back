@@ -1,6 +1,6 @@
 const { CONFIG } = require("../config");
 const { ROLES, SCOPES } = require("../config/user.config");
-const { getAllUsersDB, doUserExistDB, addUserDB, deleteUserDB, deleteUserRefreshTokensDB, updateUserDB, updateUserPasswordDB } = require("../services/user.service");
+const { getAllUsersDB, doUserExistDB, addUserDB, deleteUserDB, deleteUserRefreshTokensDB, updateUserDB, updateUserPasswordDB, getUserDB } = require("../services/user.service");
 const bcrypt = require("bcrypt");
 
 exports.getAllUsers = async (req, res) => {
@@ -139,6 +139,18 @@ exports.deleteUser = async (req, res) => {
 };
 
 
+function haveSameScopes(currentScopeStr, newScopes) {
+    const current = new Set(
+        (currentScopeStr || "").split(",").map((s) => s.trim()).filter(Boolean)
+    );
+    const next = new Set(newScopes.map((s) => String(s).trim()).filter(Boolean));
+    if (current.size !== next.size) return false;
+    for (const scope of next) {
+        if (!current.has(scope)) return false;
+    }
+    return true;
+}
+
 exports.updateUser = async (req, res) => {
     try {
         const tenantId = req.user.tenant_id;
@@ -173,8 +185,16 @@ exports.updateUser = async (req, res) => {
             });
         }
 
-        await deleteUserRefreshTokensDB(username, tenantId);
+        // Only log the user out when their permissions change; editing name,
+        // phone, email or designation must not end their session.
+        const currentUser = await getUserDB(username, tenantId);
+        const scopesChanged = !haveSameScopes(currentUser?.scope, userScopes);
+
         await updateUserDB(username, name, null, designation, phone, email, userScopes.join(","), tenantId);
+
+        if (scopesChanged) {
+            await deleteUserRefreshTokensDB(username, tenantId);
+        }
 
         return res.status(200).json({
             success: true,

@@ -24,6 +24,7 @@ const {
   getUserDeviceId,
   rotateRefreshTokenDB,
   removeRefreshTokenByTenanatId,
+  removeExpiredRefreshTokensDB,
 } = require("../services/auth.service");
 const {
   generateAccessToken,
@@ -318,6 +319,8 @@ exports.signOut = async (req, res) => {
 //     }
 // };
 
+class RefreshAuthError extends Error {}
+
 exports.getNewAccessToken = async (req, res) => {
   try {
     const refreshToken =
@@ -325,14 +328,19 @@ exports.getNewAccessToken = async (req, res) => {
       req.cookies.refreshToken ||
       req.headers["x-refresh-token"] ||
       req.body?.refreshToken;
-    if (!refreshToken) throw new Error("No refresh token");
+    if (!refreshToken) throw new RefreshAuthError("No refresh token");
 
     // 1️⃣ Verify refresh token JWT
-    const decoded = verifyToken(refreshToken);
+    let decoded;
+    try {
+      decoded = verifyToken(refreshToken);
+    } catch (jwtError) {
+      throw new RefreshAuthError(`Invalid refresh token: ${jwtError.message}`);
+    }
 
     // 2️⃣ Check refresh token exists in DB
     const isExist = await verifyRefreshTokenDB(refreshToken);
-    if (!isExist) throw new Error("Refresh token revoked");
+    if (!isExist) throw new RefreshAuthError("Refresh token revoked");
 
     // 3️⃣ Validate tenant + token version
     // const tenant = await getTenantById(decoded.tenant_id);
@@ -344,6 +352,7 @@ exports.getNewAccessToken = async (req, res) => {
 
     // 4️⃣ Get fresh user data
     const user = await getUserDB(decoded.username, decoded.tenant_id);
+    if (!user) throw new RefreshAuthError("User not found");
 
     const userDetails = {
       ...user,
@@ -375,13 +384,68 @@ exports.getNewAccessToken = async (req, res) => {
 
     res.cookie("accessToken", newAccessToken, cookieOptions);
 
+    // 6️⃣ Sliding session: once the refresh token has used half of its lifetime,
+    // issue a new one so active users are never logged out at a fixed date.
+    // The old token is kept until it expires on its own, so other open tabs
+    // that still hold it keep working.
+    let newRefreshToken;
+    const refreshLifetimeMs = parseInt(CONFIG.COOKIE_EXPIRY_REFRESH);
+    const remainingMs = decoded.exp * 1000 - Date.now();
+    if (refreshLifetimeMs > 0 && remainingMs < refreshLifetimeMs / 2) {
+      const refreshPayload = {
+        tenant_id: user.tenant_id,
+        username: user.username,
+        name: user.name,
+        role: user.role,
+        tokenVersion: user.token_version,
+        is_active: user.is_active,
+      };
+      newRefreshToken = generateRefreshToken(refreshPayload);
+      const refreshTokenExpiry = new Date(Date.now() + refreshLifetimeMs);
+
+      const deviceDetails = req.useragent || {};
+      await addRefreshTokenDB(
+        user.username,
+        newRefreshToken,
+        refreshTokenExpiry,
+        req.connection.remoteAddress,
+        `${deviceDetails.platform}\nBrowser: ${deviceDetails.browser}`,
+        "",
+        user.tenant_id
+      );
+      await removeExpiredRefreshTokensDB(user.username, user.tenant_id);
+
+      res.cookie("refreshToken", newRefreshToken, {
+        ...cookieOptions,
+        expires: refreshTokenExpiry,
+      });
+      res.cookie("kadeshfood__authenticated", true, {
+        expires: refreshTokenExpiry,
+        domain: CONFIG.FRONTEND_DOMAIN_COOKIE,
+        sameSite: false,
+        secure: process.env.NODE_ENV == "production",
+        path: "/",
+      });
+    }
+
     return res.status(200).json({
       success: true,
       message: req.__("new_token_created_successfully"),
       newAccessToken,
+      ...(newRefreshToken ? { refreshToken: newRefreshToken } : {}),
       userDetails,
     });
   } catch (error) {
+    // Server-side failures (DB down, timeouts, bugs) are not an expired session:
+    // answer 503 and keep the cookies so the client can simply retry later.
+    if (!(error instanceof RefreshAuthError)) {
+      console.error("Refresh token server error:", error);
+      return res.status(503).json({
+        success: false,
+        message: req.__("something_went_wrong_try_later"),
+      });
+    }
+
     // 🔥 Logout safely
     res.clearCookie("accessToken", {
       expires: new Date(Date.now()),
