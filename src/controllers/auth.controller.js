@@ -32,6 +32,10 @@ const {
   verifyToken,
 } = require("../utils/jwt");
 const bcrypt = require("bcrypt");
+const {
+  getRefreshTokenCandidates,
+  findActiveRefreshToken,
+} = require("../utils/refreshTokens");
 const crypto = require("crypto");
 const {
   deleteUserRefreshTokensDB,
@@ -194,9 +198,10 @@ exports.signOut = async (req, res) => {
   try {
     const user = req.user;
     const refreshToken =
-      req.cookies.refreshToken ||
+      req.refreshToken ||
       req.headers["x-refresh-token"] ||
-      req.body?.refreshToken;
+      req.body?.refreshToken ||
+      req.cookies.refreshToken;
 
     res.clearCookie("accessToken", {
       expires: new Date(Date.now()),
@@ -323,24 +328,15 @@ class RefreshAuthError extends Error {}
 
 exports.getNewAccessToken = async (req, res) => {
   try {
-    const refreshToken =
-      req.refreshToken ||
-      req.cookies.refreshToken ||
-      req.headers["x-refresh-token"] ||
-      req.body?.refreshToken;
-    if (!refreshToken) throw new RefreshAuthError("No refresh token");
-
-    // 1️⃣ Verify refresh token JWT
-    let decoded;
-    try {
-      decoded = verifyToken(refreshToken);
-    } catch (jwtError) {
-      throw new RefreshAuthError(`Invalid refresh token: ${jwtError.message}`);
+    // 1️⃣ + 2️⃣ First candidate (header, body, cookie) that is a valid JWT
+    // and still registered in the DB. A stale cookie no longer hides a
+    // valid header token.
+    if (getRefreshTokenCandidates(req).length === 0) {
+      throw new RefreshAuthError("No refresh token");
     }
-
-    // 2️⃣ Check refresh token exists in DB
-    const isExist = await verifyRefreshTokenDB(refreshToken);
-    if (!isExist) throw new RefreshAuthError("Refresh token revoked");
+    const active = await findActiveRefreshToken(req);
+    if (!active) throw new RefreshAuthError("Refresh token invalid or revoked");
+    const decoded = active.decoded;
 
     // 3️⃣ Validate tenant + token version
     // const tenant = await getTenantById(decoded.tenant_id);
@@ -428,11 +424,21 @@ exports.getNewAccessToken = async (req, res) => {
       });
     }
 
+    if (!newRefreshToken && req.cookies.refreshToken !== active.token) {
+      // The cookie was stale or missing: align it with the token that worked.
+      res.cookie("refreshToken", active.token, {
+        ...cookieOptions,
+        expires: new Date(decoded.exp * 1000),
+      });
+    }
+
     return res.status(200).json({
       success: true,
       message: req.__("new_token_created_successfully"),
       newAccessToken,
-      ...(newRefreshToken ? { refreshToken: newRefreshToken } : {}),
+      // Always return the active refresh token so the front keeps it in
+      // localStorage even if it only had it in a cookie.
+      refreshToken: newRefreshToken || active.token,
       userDetails,
     });
   } catch (error) {
