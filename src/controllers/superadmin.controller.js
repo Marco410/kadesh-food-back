@@ -3,6 +3,7 @@ const { CONFIG } = require("../config");
 const { removeRefreshTokenDB, addRefreshTokenDB, verifyRefreshTokenDB, removeExpiredRefreshTokensDB } = require("../services/auth.service");
 const { signInDB, getAdminUserDB, getActiveTenantsDB, getInActiveTenantsDB, getAllTenantsDB, getOrdersProcessedTodayDB, getSalesVolumeTodayDB, getMRRValueDB, getARRValueDB, getRestaurantsTotalCustomersDB, getSuperAdminTopSellingItemsDB, getSuperAdminSalesVolumeDB, getSuperAdminOrdersProcessedDB, getTenantsDB, addTenantDB, updateTenantDB, getTenantCntByIdDB, getTenantDetailsByIdDB, logoutAllUsersOfTenantDB, deleteTenantDB, getTenantsDataByStatusDB, getTenantSubscriptionHistoryDB, getTenantTotalUsersDB, getTenantDetailsDB, getTenantStoreDetailsDB, upsertGatewayDB, getGatewayDB, updateGatewayStatusDB, getAllPaymentGatewaysDB, activatePaymentGatewayDB } = require("../services/superadmin.service")
 const { generateAccessToken, generateRefreshToken } = require("../utils/jwt");
+const { findActiveRefreshToken } = require("../utils/refreshTokens");
 const { checkEmailExistsSuperadminDB } = require('../services/auth.service');
 const { encryptCredentials, sanitizeCredentialsForUI } = require("../utils/encryptCredentials");
 
@@ -97,7 +98,7 @@ exports.signIn = async (req, res) => {
 exports.signOut = async (req, res) => {
     try {
         const user = req.user;
-        const refreshToken = req.cookies.refreshToken;
+        const refreshToken = req.refreshToken || req.cookies.refreshToken;
 
         const cookieOptions = {
             expires: new Date(Date.now()),
@@ -137,17 +138,12 @@ exports.signOut = async (req, res) => {
 
 exports.getNewAccessToken = async (req, res) => {
     try {
-        const user = req.user;
-        const refreshToken =
-            req.refreshToken ||
-            req.cookies.refreshToken ||
-            req.headers["x-refresh-token"] ||
-            req.body?.refreshToken;
+        // First candidate (header, body, cookie) that is a valid JWT and
+        // still registered in the DB.
+        const active = await findActiveRefreshToken(req);
+        const user = active?.decoded;
 
-        // verify the refresh token with the DB
-        const isExist = await verifyRefreshTokenDB(refreshToken);
-
-        if (isExist) {
+        if (active) {
             // generate new access token
             // set cookie
             const cookieOptions = {
@@ -214,7 +210,8 @@ exports.getNewAccessToken = async (req, res) => {
                 success: true,
                 message: req.__("new_token_created_successfully"), // Translate message
                 accessToken,
-                ...(newRefreshToken ? { refreshToken: newRefreshToken } : {}),
+                // Always return the active refresh token so the front keeps it.
+                refreshToken: newRefreshToken || active.token,
             });
         } else {
             res.clearCookie('accessToken', {

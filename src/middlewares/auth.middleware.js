@@ -4,33 +4,44 @@ const { ROLES } = require("../config/user.config");
 const { getAdminUserDB } = require("../services/superadmin.service");
 const { getTenantById, addRefreshTokenDB } = require("../services/auth.service");
 const { CONFIG } = require("../config");
+const { getRefreshTokenCandidates, getVerifiedRefreshTokens } = require("../utils/refreshTokens");
 
 exports.isLoggedIn = (req, res, next) => {
-    let token;
-   
+    // Prefer the Authorization header (managed by the front) over the cookie,
+    // which may be stale or belong to another session.
+    const headerToken =
+        req.headers.authorization && req.headers.authorization.startsWith('Bearer')
+            ? req.headers.authorization.split(" ")[1]
+            : null;
+    const tokens = [...new Set([headerToken, req.cookies.accessToken].filter(Boolean))];
 
-    if(req.cookies.accessToken || 
-        (req.headers.authorization && req.headers.authorization.startsWith('Bearer'))
-    ) {
-        token = req.cookies.accessToken || req.headers.authorization.split(" ")[1];
-    }
-
-    if(!token) {
+    if(tokens.length === 0) {
         return res.status(401).json({
             success: false,
             message: req.__("login_again_to_access")
         });
     }
-    req.token = token;
+    req.token = tokens[0];
+    req.tokenCandidates = tokens;
     next();
 } 
 
 exports.isAuthenticated = async (req, res, next) => {
   try {
-    const accessToken = req.token || req.cookies.accessToken;
-    if (!accessToken) throw new Error("No token");
+    const candidates = req.tokenCandidates || [req.token || req.cookies.accessToken].filter(Boolean);
+    if (candidates.length === 0) throw new Error("No token");
 
-    let decoded = verifyToken(accessToken);  
+    // Use the first token that verifies (header first, then cookie).
+    let decoded;
+    for (const candidate of candidates) {
+        try {
+            decoded = verifyToken(candidate);
+            break;
+        } catch {
+            // try the next candidate
+        }
+    }
+    if (!decoded) throw new Error("Invalid token");
     
     // if(decoded.tenant_id){
     //      const tenant = await getTenantById(decoded.tenant_id);
@@ -126,55 +137,42 @@ exports.isSubscriptionActive = async (req, res, next) => {
 };
 
 exports.hasRefreshToken = (req, res, next) => {
-    const token =
-        req.cookies.refreshToken ||
-        req.headers["x-refresh-token"] ||
-        req.body?.refreshToken;
+    const verified = getVerifiedRefreshTokens(req);
 
-    if(!token) {
+    if(verified.length === 0) {
+        const hadToken = getRefreshTokenCandidates(req).length > 0;
+        if (hadToken) {
+            console.error("Refresh token rejected: no candidate passed JWT verification");
+            const cookieOptions = {
+                expires: new Date(Date.now()),
+                httpOnly: true,
+                domain: CONFIG.FRONTEND_DOMAIN_COOKIE,
+                sameSite: false,
+                secure: process.env.NODE_ENV == "production",
+                path: "/"
+            };
+            res.clearCookie('accessToken', cookieOptions);
+            res.clearCookie('refreshToken', cookieOptions);
+            res.clearCookie('kadeshfood__authenticated', {
+                expires: new Date(Date.now()),
+                domain: CONFIG.FRONTEND_DOMAIN_COOKIE,
+                sameSite: false,
+                secure: process.env.NODE_ENV == "production",
+                path: "/"
+            });
+        }
+
         return res.status(401).json({
             success: false,
+            loginNeeded: true,
             message: req.__("login_again_to_access")
         });
     }
-    try {
-        const decodedToken = verifyToken(token);
-        req.user = decodedToken;
-        req.refreshToken = token;
 
-        next();
-    } catch (error) {
-        console.error(error);
-
-        res.clearCookie('accessToken',{
-            expires: new Date(Date.now() ),
-            httpOnly: true,
-            domain: CONFIG.FRONTEND_DOMAIN_COOKIE,
-            sameSite: false,
-            secure: process.env.NODE_ENV == "production",
-            path: "/"
-        });
-        res.clearCookie('refreshToken', {
-            expires: new Date(Date.now()),
-            httpOnly: true,
-            domain: CONFIG.FRONTEND_DOMAIN_COOKIE,
-            sameSite: false,
-            secure: process.env.NODE_ENV == "production",
-            path: "/"
-        }); 
-        res.clearCookie('kadeshfood__authenticated', {
-            expires: new Date(Date.now()),
-            domain: CONFIG.FRONTEND_DOMAIN_COOKIE,
-            sameSite: false,
-            secure: process.env.NODE_ENV == "production",
-            path: "/"
-        });
-
-        return res.status(401).json({
-            success: false,
-            message: req.__("operation_not_allowed")
-        });
-    }
+    req.verifiedRefreshTokens = verified;
+    req.user = verified[0].decoded;
+    req.refreshToken = verified[0].token;
+    next();
 } 
 
 function parsePlanFeatures(features) {
