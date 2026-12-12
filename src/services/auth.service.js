@@ -91,7 +91,8 @@ exports.getUserDB = async (username, tenantId) => {
         ON u.tenant_id = t.id
       LEFT JOIN plans p
         ON t.payment_gateway_product_id = p.payment_gateway_product_id
-        AND p.is_deleted = 0
+        -- No is_deleted filter: tenants on a soft-deleted plan keep its features,
+        -- same as signInDB and the authorize middleware.
 
       WHERE u.username = ? 
         AND u.tenant_id = ?
