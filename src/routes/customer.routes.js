@@ -25,7 +25,14 @@ router.post(
   isLoggedIn,
   isAuthenticated,
   isSubscriptionActive,
-  authorize([SCOPES.MANAGE_CUSTOMERS]),
+  // POS and reservations create customers from their own screens.
+  authorize([
+    SCOPES.CUSTOMERS,
+    SCOPES.MANAGE_CUSTOMERS,
+    SCOPES.POS,
+    SCOPES.RESERVATIONS,
+    SCOPES.MANAGE_RESERVATIONS,
+  ]),
   addCustomer
 );
 
@@ -52,7 +59,7 @@ router.post(
   isLoggedIn,
   isAuthenticated,
   isSubscriptionActive,
-  authorize([SCOPES.CUSTOMERS, SCOPES.VIEW_CUSTOMERS]),
+  authorize([SCOPES.CUSTOMERS, SCOPES.MANAGE_CUSTOMERS]),
   uploadBulkCustomers
 );
 
@@ -69,7 +76,15 @@ router.get(
   isLoggedIn,
   isAuthenticated,
   isSubscriptionActive,
-  authorize([SCOPES.CUSTOMERS, SCOPES.VIEW_CUSTOMERS]),
+  // POS and reservations search customers from their own screens.
+  authorize([
+    SCOPES.CUSTOMERS,
+    SCOPES.VIEW_CUSTOMERS,
+    SCOPES.MANAGE_CUSTOMERS,
+    SCOPES.POS,
+    SCOPES.RESERVATIONS,
+    SCOPES.MANAGE_RESERVATIONS,
+  ]),
   searchCustomer
 );
 
