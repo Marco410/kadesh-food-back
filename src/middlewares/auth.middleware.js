@@ -177,6 +177,18 @@ exports.hasRefreshToken = (req, res, next) => {
     }
 } 
 
+function parsePlanFeatures(features) {
+    if (Array.isArray(features)) return features;
+    if (!features) return [];
+    try {
+        const parsed = JSON.parse(features);
+        if (Array.isArray(parsed)) return parsed;
+    } catch {
+        // Not JSON: fall back to a comma-separated list.
+    }
+    return String(features).split(",").map((s) => s.trim()).filter(Boolean);
+}
+
 exports.authorize = (requiredScopes) => {
     return async (req, res, next) => {
         try {
@@ -184,7 +196,13 @@ exports.authorize = (requiredScopes) => {
             const {username,  tenant_id, planFeatures,  scope: userScopes} = req.user;
         
             const user = await getUserDB(username, tenant_id);
-            console.log("User fetched for authorization:", user.plan_features);
+
+            if(!user) {
+                return res.status(401).json({
+                    success: false,
+                    message: req.__("operation_not_allowed")
+                });
+            }
 
 
             // const isSame =
@@ -200,21 +218,15 @@ exports.authorize = (requiredScopes) => {
             //   });
             // }
 
-            const userPlanScopesArr = user?.plan_features || [];
-            // const userScopes = user?.scope || "";
+            // Compare against the list of plan features, not the raw JSON text,
+            // so "CUSTOMERS" does not match inside "MANAGE_CUSTOMERS".
+            const userPlanScopesArr = parsePlanFeatures(user.plan_features);
 
             const hasAccess = requiredScopes.some((scope)=> userPlanScopesArr.includes(scope));
 
             if(!hasAccess) {
                 return res.status(403).json({
-                    success: false, 
-                    message: req.__("operation_not_allowed")
-                });
-            }
-
-            if(!user) {
-                return res.status(401).json({
-                    success: false, 
+                    success: false,
                     message: req.__("operation_not_allowed")
                 });
             }
@@ -234,7 +246,7 @@ exports.authorize = (requiredScopes) => {
             //   });
             // }
 
-            const userScopesArr = user?.scope?.split(",")?.map(s=>s.trim());
+            const userScopesArr = (user.scope || "").split(",").map(s=>s.trim()).filter(Boolean);
 
             const isOperationAllowed = requiredScopes.some((scope)=>userScopesArr.includes(scope));
 
